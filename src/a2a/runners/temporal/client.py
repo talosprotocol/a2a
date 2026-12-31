@@ -184,5 +184,6 @@ class TemporalTaskRunner(BaseTaskRunner):
         context_id: str | None = None,
         state: TaskState | None = None,
         limit: int = 20,
+        page_token: str | None = None,
     ) -> list[Task]:
-        return self.store.list_tasks(context_id=context_id, state=state, limit=limit)
+        return self.store.list_tasks(context_id=context_id, state=state, limit=limit, page_token=page_token)

@@ -82,6 +82,7 @@ class InMemoryTaskStore(BaseTaskStore):
         context_id: str | None = None,
         state: TaskState | None = None,
         limit: int = 50,
+        page_token: str | None = None,
     ) -> list[Task]:
         with self._lock:
             results = list(self._tasks.values())
@@ -89,6 +90,10 @@ class InMemoryTaskStore(BaseTaskStore):
                 results = [t for t in results if t.context_id == context_id]
             if state:
                 results = [t for t in results if t.status.state == state]
-            # Most recent first
             results.reverse()
+            if page_token is not None:
+                for index, task in enumerate(results):
+                    if task.id == page_token:
+                        return results[index + 1:index + 1 + limit]
+                raise ValueError("Unknown pageToken for this selection")
             return results[:limit]

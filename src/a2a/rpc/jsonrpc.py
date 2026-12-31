@@ -235,16 +235,16 @@ class A2AJsonRpcDispatcher:
                 }
 
             elif method in {"ListTasks", "tasks/list", "tasks.list"}:
-                context_id = params.get("contextId")
-                state_str = params.get("state")
-                state = TaskState.from_str(state_str) if state_str else None
-                limit = int(params.get("limit", 20))
-                tasks = self.runner.list_tasks(context_id=context_id, state=state, limit=limit)
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"tasks": [t.to_dict() for t in tasks]},
-                }
+                try:
+                    result = self._list_page(params)
+                except ValueError as exc:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "Invalid params",
+                                  "data": {"details": str(exc)}},
+                    }
+                return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
             return {
                 "jsonrpc": "2.0",
@@ -267,3 +267,57 @@ class A2AJsonRpcDispatcher:
                     "data": {"details": str(exc)},
                 },
             }
+
+    def _list_page(self, params: dict[str, Any]) -> dict[str, Any]:
+        supported = {"contextId", "status", "state", "limit", "pageSize",
+                     "pageToken", "historyLength", "includeArtifacts"}
+        if params.keys() - supported:
+            raise ValueError("Unsupported ListTasks parameter")
+        for name, alias in (("status", "state"), ("pageSize", "limit")):
+            if name in params and alias in params and params[name] != params[alias]:
+                raise ValueError(f"Conflicting {name} and {alias}")
+
+        size = params.get("pageSize", params.get("limit", 20))
+        if type(size) is not int or not 1 <= size <= 100:
+            raise ValueError("pageSize must be an integer from 1 through 100")
+        history = params.get("historyLength")
+        if history is not None and (type(history) is not int or history < 0):
+            raise ValueError("historyLength must be a nonnegative integer")
+        artifacts = params.get("includeArtifacts", True)
+        if not isinstance(artifacts, bool):
+            raise ValueError("includeArtifacts must be a boolean")
+        context = params.get("contextId")
+        token = params.get("pageToken")
+        for value in (context, token):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError("contextId and pageToken must be nonempty strings")
+
+        raw = params.get("status", params.get("state"))
+        state = None
+        if raw is not None:
+            if not isinstance(raw, str):
+                raise ValueError("Invalid status")
+            name = raw.upper().removeprefix("TASK_STATE_")
+            if name == "INPUT_REQUIRED":
+                name = "WAITING_INPUT"
+            try:
+                state = TaskState("TASK_STATE_" + name)
+            except ValueError as exc:
+                raise ValueError("Unsupported task status") from exc
+
+        tasks = self.runner.list_tasks(
+            context_id=context, state=state, limit=size + 1, page_token=token
+        )
+        items = []
+        for task in tasks[:size]:
+            item = task.to_dict()
+            if history is not None:
+                item["history"] = item["history"][-history:] if history else []
+            if not artifacts:
+                item["artifacts"] = []
+            items.append(item)
+        return {
+            "tasks": items,
+            "pageSize": size,
+            "nextPageToken": tasks[size - 1].id if len(tasks) > size else None,
+        }

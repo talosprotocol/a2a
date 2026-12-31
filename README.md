@@ -123,6 +123,12 @@ if __name__ == "__main__":
 
 ---
 
+### Standalone task pagination
+
+Use `ListTasks` with `contextId`, `status` and `pageSize` (1–100, default 20). Legacy `state` and `limit` aliases remain supported. Pass the returned `nextPageToken` as `pageToken` with the same filters until it is null. Treat tokens as opaque and specific to this endpoint. The standalone service returns the requested page size without promising a total count or a snapshot across concurrent updates.
+
+The service supports `historyLength` and `includeArtifacts`. Unknown filters, invalid cursor IDs and conflicting aliases return JSON-RPC error -32602. Custom task runners and stores must accept the optional page_token keyword and return tasks strictly after that ID within the selected results. In-memory ordering is newest creation first. SQLite orders by descending update time and task ID.
+
 ### 2. Streaming Tasks with Real-Time SSE Chunking
 
 Execute long-running tasks asynchronously while streaming intermediate tokens and status updates:

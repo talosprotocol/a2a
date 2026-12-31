@@ -47,5 +47,6 @@ class BaseTaskStore(ABC):
         context_id: str | None = None,
         state: TaskState | None = None,
         limit: int = 50,
+        page_token: str | None = None,
     ) -> list[Task]:
         pass

@@ -72,6 +72,7 @@ class BaseTaskRunner(ABC):
         context_id: str | None = None,
         state: TaskState | None = None,
         limit: int = 20,
+        page_token: str | None = None,
     ) -> list[Task]:
         """List tasks by context or state."""
         pass

@@ -355,3 +355,9 @@ For end-to-end cryptographic authentication, Ed25519 decentralized identifiers (
 ## License
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.
+
+### In-memory subscription lifecycle
+
+Each subscriber receives a current status snapshot, then ordered updates. Close a partially consumed async generator with `aclose()` or use `contextlib.aclosing`. Canceling a nonterminal task publishes the canceled status to existing subscribers and releases completion waiters. Subscribers joining after termination receive the final status and task snapshot.
+
+A subscriber may buffer up to 128 updates. On overflow it is detached and the next read raises `BufferError`. Reconnect with the same task ID for a fresh snapshot. The in-memory runner does not promise replay of intermediate events missed during disconnection.

@@ -18,7 +18,7 @@ LOGGER = logging.getLogger(__name__)
 class InMemoryTaskRunner(BaseTaskRunner):
     def __init__(self, store: BaseTaskStore | None = None) -> None:
         self.store: BaseTaskStore = store or InMemoryTaskStore()
-        self._subscribers: dict[str, list[asyncio.Queue[StreamResponse]]] = {}
+        self._subscribers: dict[str, list[asyncio.Queue[StreamResponse | None]]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._completion_events: dict[str, asyncio.Event] = {}
         self._active_async_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -32,12 +32,19 @@ class InMemoryTaskRunner(BaseTaskRunner):
             self._subscribers[task_id] = []
 
     async def _emit_stream_response(self, task_id: str, response: StreamResponse) -> None:
+        self._publish(task_id, response)
+
+    def _publish(self, task_id: str, response: StreamResponse) -> None:
         queues = self._subscribers.get(task_id, [])
-        for q in list(queues):
-            try:
-                q.put_nowait(response)
-            except Exception as exc:
-                LOGGER.debug("Failed to deliver stream event for task %s: %s", task_id, exc)
+        for queue in list(queues):
+            if queue.full():
+                # Never silently drop an event and pretend the stream is complete.
+                queues.remove(queue)
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait(None)
+            else:
+                queue.put_nowait(response)
 
     async def execute_immediate(
         self,
@@ -58,6 +65,8 @@ class InMemoryTaskRunner(BaseTaskRunner):
         )
 
         async def emit_status(step_msg: str, details: dict[str, Any] | None = None) -> None:
+            if self._cancel_events[task_id].is_set():
+                return
             new_status = self.store.update_status(
                 task_id, TaskState.WORKING, message=step_msg, details=details
             )
@@ -72,14 +81,6 @@ class InMemoryTaskRunner(BaseTaskRunner):
         try:
             output_text, artifacts = await handler(task, emit_status, check_cancelled)
             if check_cancelled():
-                term_status = self.store.update_status(
-                    task_id, TaskState.CANCELED, message="Task canceled by user"
-                )
-                term_event = TaskStatusUpdateEvent(
-                    task_id=task_id, context_id=context_id, status=term_status
-                )
-                await self._emit_stream_response(task_id, StreamResponse(status_update=term_event))
-                self._completion_events[task_id].set()
                 updated_task = self.store.get_task(task_id) or task
                 return updated_task, Message.from_text(
                     "Task was canceled", role="agent", context_id=context_id
@@ -110,6 +111,8 @@ class InMemoryTaskRunner(BaseTaskRunner):
 
             return final_task, agent_message
         except Exception as exc:
+            if check_cancelled():
+                raise
             LOGGER.exception("Immediate task %s failed: %s", task_id, exc)
             fail_status = self.store.update_status(task_id, TaskState.FAILED, message=str(exc))
             fail_event = TaskStatusUpdateEvent(
@@ -165,6 +168,8 @@ class InMemoryTaskRunner(BaseTaskRunner):
         context_id = task.context_id
 
         async def emit_status(step_msg: str, details: dict[str, Any] | None = None) -> None:
+            if self._cancel_events[task_id].is_set():
+                return
             new_status = self.store.update_status(
                 task_id, TaskState.WORKING, message=step_msg, details=details
             )
@@ -183,6 +188,8 @@ class InMemoryTaskRunner(BaseTaskRunner):
                     timeout=execution_timeout,
                 )
             except asyncio.TimeoutError:
+                if check_cancelled():
+                    return
                 LOGGER.warning(
                     "Background task %s exceeded execution ceiling of %.1f s; marking FAILED.",
                     task_id,
@@ -208,13 +215,6 @@ class InMemoryTaskRunner(BaseTaskRunner):
                 return
 
             if check_cancelled():
-                term_status = self.store.update_status(
-                    task_id, TaskState.CANCELED, message="Task canceled by user"
-                )
-                term_event = TaskStatusUpdateEvent(
-                    task_id=task_id, context_id=context_id, status=term_status
-                )
-                await self._emit_stream_response(task_id, StreamResponse(status_update=term_event))
                 return
 
             for art in artifacts:
@@ -239,6 +239,8 @@ class InMemoryTaskRunner(BaseTaskRunner):
                 task_id, StreamResponse(status_update=final_event, task=final_task)
             )
         except Exception as exc:
+            if check_cancelled():
+                return
             LOGGER.exception("Background task %s failed: %s", task_id, exc)
             fail_status = self.store.update_status(task_id, TaskState.FAILED, message=str(exc))
             fail_event = TaskStatusUpdateEvent(
@@ -250,36 +252,32 @@ class InMemoryTaskRunner(BaseTaskRunner):
 
     async def subscribe_task(self, task_id: str) -> AsyncGenerator[StreamResponse, None]:
         self._ensure_events(task_id)
-        queue: asyncio.Queue[StreamResponse] = asyncio.Queue()
+        queue: asyncio.Queue[StreamResponse | None] = asyncio.Queue(maxsize=128)
         self._subscribers[task_id].append(queue)
 
-        task = self.store.get_task(task_id)
-        if task:
-            init_event = TaskStatusUpdateEvent(
-                task_id=task.id, context_id=task.context_id, status=task.status
-            )
-            yield StreamResponse(status_update=init_event)
-            if task.status.state in {TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELED}:
-                yield StreamResponse(task=task)
-                self._subscribers[task_id].remove(queue)
-                return
-
+        terminal = {TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELED}
         try:
+            task = self.store.get_task(task_id)
+            if task:
+                snapshot = TaskStatusUpdateEvent(
+                    task_id=task.id, context_id=task.context_id, status=task.status
+                )
+                # The store can mutate task.status while the initial yield is suspended.
+                was_terminal = snapshot.status.state in terminal
+                yield StreamResponse(status_update=snapshot)
+                if was_terminal:
+                    yield StreamResponse(task=task)
+                    return
+
             while True:
-                resp = await queue.get()
-                yield resp
-                if resp.task and resp.task.status.state in {
-                    TaskState.COMPLETED,
-                    TaskState.FAILED,
-                    TaskState.CANCELED,
-                }:
-                    break
-                if resp.status_update and resp.status_update.status.state in {
-                    TaskState.COMPLETED,
-                    TaskState.FAILED,
-                    TaskState.CANCELED,
-                }:
-                    break
+                response = await queue.get()
+                if response is None:
+                    raise BufferError("Subscriber fell behind. Reconnect for current task state.")
+                yield response
+                if response.task and response.task.status.state in terminal:
+                    return
+                if response.status_update and response.status_update.status.state in terminal:
+                    return
         finally:
             if queue in self._subscribers.get(task_id, []):
                 self._subscribers[task_id].remove(queue)
@@ -301,12 +299,16 @@ class InMemoryTaskRunner(BaseTaskRunner):
         if task.status.state in {TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELED}:
             return False
 
+        status = self.store.update_status(task_id, TaskState.CANCELED, message=reason)
         self._cancel_events[task_id].set()
+        self._completion_events[task_id].set()
+        event = TaskStatusUpdateEvent(
+            task_id=task_id, context_id=task.context_id, status=status
+        )
+        self._publish(task_id, StreamResponse(status_update=event))
         bg = self._active_async_tasks.get(task_id)
         if bg and not bg.done():
             bg.cancel()
-
-        self.store.update_status(task_id, TaskState.CANCELED, message=reason)
         return True
 
     def get_task(self, task_id: str) -> Task | None:

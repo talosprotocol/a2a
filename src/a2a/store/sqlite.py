@@ -249,6 +249,7 @@ class SqliteTaskStore(BaseTaskStore):
         context_id: str | None = None,
         state: TaskState | None = None,
         limit: int = 50,
+        page_token: str | None = None,
     ) -> list[Task]:
         query = "SELECT task_id FROM a2a_tasks"
         conditions = []
@@ -259,12 +260,21 @@ class SqliteTaskStore(BaseTaskStore):
         if state:
             conditions.append("state = ?")
             params.append(state.value)
-        if conditions:
-            query += " WHERE " + " AND ".join(conditions)
-        query += " ORDER BY updated_at DESC LIMIT ?"
-        params.append(limit)
-
         with self._lock:
+            if page_token is not None:
+                keys = " AND ".join([*conditions, "task_id = ?"])
+                cursor = self.conn.execute(
+                    "SELECT updated_at FROM a2a_tasks WHERE " + keys,
+                    (*params, page_token),
+                ).fetchone()
+                if cursor is None:
+                    raise ValueError("Unknown pageToken for this selection")
+                conditions.append("(updated_at, task_id) < (?, ?)")
+                params.extend([cursor["updated_at"], page_token])
+            if conditions:
+                query += " WHERE " + " AND ".join(conditions)
+            query += " ORDER BY updated_at DESC, task_id DESC LIMIT ?"
+            params.append(limit)
             rows = self.conn.execute(query, tuple(params)).fetchall()
             tasks: list[Task] = []
             for r in rows:
